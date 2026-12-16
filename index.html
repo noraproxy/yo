@@ -1,0 +1,366 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>​⁠​</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:#fff;color:#111;font-family:Arial,Helvetica,sans-serif}
+main{max-width:680px;margin:0 auto}
+h1{font-size:27px;font-weight:600;margin:8px 0 24px}
+label{display:block;margin:18px 0 7px;font-size:14px;font-weight:600}
+input[type=password],textarea,input[type=file]{display:block;width:100%;font:inherit}
+input[type=password],textarea{border:1px solid #ccc;border-radius:7px;padding:12px;background:white;color:#111}
+textarea{min-height:220px;resize:vertical;line-height:1.5}
+button{border:1px solid #ccc;background:#fff;color:#111;border-radius:7px;padding:10px 14px;font:inherit;cursor:pointer;margin:5px 5px 5px 0}
+button:hover{background:#f3f3f3}
+button:disabled{opacity:.5;cursor:not-allowed}
+.primary{background:#111;color:#fff;border-color:#111}
+.primary:hover{background:#333}
+.section{border:1px solid #e2e2e2;border-radius:10px;padding:17px;margin-top:18px}
+.status{min-height:22px;margin-top:12px;font-size:14px;color:#444;overflow-wrap:anywhere}
+.small{color:#666;font-size:12px;line-height:1.5}
+audio{width:100%;margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+  <h1>property of aaron carter (pac association)</h1>
+
+  <div class="section">
+    <label for="password">password</label>
+    <input id="password" type="password" placeholder="enter password" autocomplete="new-password">
+    <p class="small">use the same password to reopen your encrypted pac file.</p>
+  </div>
+
+  <div class="section">
+    <label for="notes">notes</label>
+    <textarea id="notes" placeholder="type here..."></textarea>
+
+    <label>recording</label>
+    <div id="recordingStatus" role="status">not recording.</div>
+    <button id="startRecording">record</button>
+    <button id="stopRecording" disabled>stop</button>
+    <audio id="audioPreview" controls hidden></audio>
+  </div>
+
+  <div class="section">
+    <label for="fileName">name</label>
+    <input id="fileName" type="text" placeholder="type a name" autocomplete="off" style="display:block;width:100%;font:inherit;border:1px solid #ccc;border-radius:7px;padding:12px;background:white;color:#111">
+    <button class="primary" id="downloadFile">save file</button>
+
+    <label for="uploadFile">open encrypted file</label>
+    <input id="uploadFile" type="file" accept=".pac,application/octet-stream">
+    <button id="decryptFile">open file</button>
+    <div id="status" class="status" role="status" aria-live="polite"></div>
+  </div>
+</main>
+
+<script>
+(() => {
+"use strict";
+
+// Automatically open the app in an about:blank tab with an invisible tab title.
+// The named child continues running the app without opening another tab.
+if (window.name !== "pac-association-blank-tab") {
+  let blankTab = null;
+  try {
+    blankTab = window.open("about:blank", "_blank");
+    if (blankTab) {
+      blankTab.name = "pac-association-blank-tab";
+      const source = document.documentElement.outerHTML;
+      blankTab.document.open();
+      blankTab.document.write(source);
+      blankTab.document.close();
+      blankTab.document.title = "\u200b\u2060\u200b";
+      document.title = "\u200b\u2060\u200b";
+      // Try to close the original tab after the about:blank app has been created.
+      // Browsers only allow this when the original tab was opened by script.
+      setTimeout(() => window.close(), 150);
+    } else {
+      // If the browser blocks the popup, show this message on the original tab.
+      document.body.innerHTML = "";
+      document.title = "\u200b\u2060\u200b";
+      const message = document.createElement("div");
+      message.textContent = "turn popups on";
+      message.style.cssText = "min-height:100vh;display:flex;align-items:center;justify-content:center;font:16px Arial,Helvetica,sans-serif;color:#111;background:#fff;";
+      document.body.appendChild(message);
+    }
+  } catch (error) {
+    document.body.innerHTML = "";
+    document.title = "\u200b\u2060\u200b";
+    const message = document.createElement("div");
+    message.textContent = "turn popups on";
+    message.style.cssText = "min-height:100vh;display:flex;align-items:center;justify-content:center;font:16px Arial,Helvetica,sans-serif;color:#111;background:#fff;";
+    document.body.appendChild(message);
+  }
+}
+
+const $ = id => document.getElementById(id);
+let recorder = null;
+let chunks = [];
+let audioBlob = null;
+let stream = null;
+let audioUrl = null;
+let recording = false;
+
+function status(message) {
+  $("status").textContent = message;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 32768) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const result = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    result[i] = binary.charCodeAt(i);
+  }
+  return result;
+}
+
+function randomBytes(length) {
+  return crypto.getRandomValues(new Uint8Array(length));
+}
+
+async function deriveKey(password, salt) {
+  const material = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveKey"]
+  );
+
+  return crypto.subtle.deriveKey({
+    name: "PBKDF2",
+    salt,
+    iterations: 250000,
+    hash: "SHA-256"
+  }, material, {
+    name: "AES-GCM",
+    length: 256
+  }, false, ["encrypt", "decrypt"]);
+}
+
+function download(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function setAudio(blob) {
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = null;
+  audioBlob = blob;
+
+  if (blob && blob.size) {
+    audioUrl = URL.createObjectURL(blob);
+    $("audioPreview").src = audioUrl;
+    $("audioPreview").hidden = false;
+  } else {
+    $("audioPreview").removeAttribute("src");
+    $("audioPreview").hidden = true;
+  }
+}
+
+$("startRecording").addEventListener("click", async () => {
+  if (recording) return;
+
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    $("recordingStatus").textContent =
+      "recording is unavailable in this browser or page context.";
+    return;
+  }
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    chunks = [];
+
+    const options = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? {mimeType:"audio/webm;codecs=opus"}
+      : {};
+
+    recorder = new MediaRecorder(stream, options);
+
+    recorder.addEventListener("dataavailable", event => {
+      if (event.data?.size) chunks.push(event.data);
+    });
+
+    recorder.addEventListener("stop", () => {
+      const type = recorder.mimeType || "audio/webm";
+      setAudio(new Blob(chunks, {type}));
+
+      $("recordingStatus").textContent = "recording ready to save.";
+
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      stream = null;
+
+      $("startRecording").disabled = false;
+      $("stopRecording").disabled = true;
+    });
+
+    recorder.start();
+    recording = true;
+    $("startRecording").disabled = true;
+    $("stopRecording").disabled = false;
+    $("recordingStatus").textContent = "recording in progress...";
+    status("");
+  } catch (error) {
+    $("recordingStatus").textContent =
+      "microphone access failed. check your browser permissions.";
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+});
+
+$("stopRecording").addEventListener("click", () => {
+  if (recorder && recording && recorder.state !== "inactive") {
+    recording = false;
+    recorder.stop();
+  }
+});
+
+$("downloadFile").addEventListener("click", async () => {
+  const password = $("password").value;
+
+  if (!password) {
+    status("enter a password first.");
+    return;
+  }
+
+  if (recording) {
+    status("stop recording before saving.");
+    return;
+  }
+
+  try {
+    status("encrypting pac...");
+
+    const payload = {
+      format:"PAC-VAULT",
+      version:1,
+      notes:$("notes").value,
+      audio:audioBlob ? {
+        mimeType:audioBlob.type || "audio/webm",
+        data:bytesToBase64(new Uint8Array(await audioBlob.arrayBuffer()))
+      } : null,
+      savedAt:new Date().toISOString()
+    };
+
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const key = await deriveKey(password, salt);
+
+    const encrypted = await crypto.subtle.encrypt(
+      {name:"AES-GCM", iv},
+      key,
+      new TextEncoder().encode(JSON.stringify(payload))
+    );
+
+    const packageData = {
+      format:"PAC-ENCRYPTED",
+      version:1,
+      salt:bytesToBase64(salt),
+      iv:bytesToBase64(iv),
+      data:bytesToBase64(new Uint8Array(encrypted))
+    };
+
+    const file = new Blob(
+      [JSON.stringify(packageData)],
+      {type:"application/octet-stream"}
+    );
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const typedName = $("fileName").value.trim();
+    if (!typedName) {
+      status("type a name first.");
+      return;
+    }
+    const safeName = typedName.replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, "-");
+    download(file, `propertyofaaroncarter-${safeName}-${stamp}.pac`);
+    status("pac saved as an encrypted file.");
+  } catch (error) {
+    status("could not encrypt the file. try again.");
+  }
+});
+
+$("decryptFile").addEventListener("click", async () => {
+  const password = $("password").value;
+  const file = $("uploadFile").files[0];
+
+  if (!password) {
+    status("enter your password first.");
+    return;
+  }
+
+  if (!file) {
+    status("choose an encrypted file first.");
+    return;
+  }
+
+  try {
+    status("opening encrypted file...");
+
+    const packageData = JSON.parse(await file.text());
+
+    if (packageData.format !== "PAC-ENCRYPTED") {
+      throw new Error("Invalid PAC file");
+    }
+
+    const key = await deriveKey(
+      password,
+      base64ToBytes(packageData.salt)
+    );
+
+    const plaintext = await crypto.subtle.decrypt({
+      name:"AES-GCM",
+      iv:base64ToBytes(packageData.iv)
+    }, key, base64ToBytes(packageData.data));
+
+    const payload = JSON.parse(
+      new TextDecoder().decode(plaintext)
+    );
+
+    if (payload.format !== "PAC-VAULT") {
+      throw new Error("Invalid content");
+    }
+
+    $("notes").value = payload.notes || "";
+
+    if (payload.audio?.data) {
+      setAudio(new Blob(
+        [base64ToBytes(payload.audio.data)],
+        {type:payload.audio.mimeType || "audio/webm"}
+      ));
+    } else {
+      setAudio(null);
+    }
+
+    status("encrypted file opened successfully.");
+  } catch (error) {
+    status("could not open the file. check your password and file.");
+  }
+});
+
+window.addEventListener("beforeunload", () => {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+});
+})();
+</script>
+</body>
+</html>
